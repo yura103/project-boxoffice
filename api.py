@@ -5,7 +5,6 @@
 
 확인
     http://127.0.0.1:8000/api/movies?target_date=2026-11-08
-    http://127.0.0.1:8000/api/recommendations?target_date=2026-11-14&week=2
     http://127.0.0.1:8000/api/movie-list
     http://127.0.0.1:8000/api/trend?movie_cd=20261807
     http://127.0.0.1:8000/docs   (자동 문서)
@@ -28,9 +27,12 @@ SAMPLE_DIR = ROOT / "data" / "sample"
 NO_DATA_MSG = "조건에 맞는 데이터가 없습니다"
 
 COLUMNS = [
-    "date", "rank", "movie_cd", "movie_nm", "open_dt",
+    "date", "rank", "movie_cd", "movie_nm", "open_dt", "week_since_open",
     "sales_amt", "audi_cnt", "scrn_cnt", "show_cnt", "audi_per_show",
+    "days_in_7d", "audi_per_show_7d", "efficiency_7d",
 ]
+# 편성 판단은 '전날' 기준 최근 7일 값을 쓴다 → 같은 영화의 전날 행 값을 *_prev 로 붙임
+PREV_COLUMNS = ["days_in_7d", "audi_per_show_7d", "efficiency_7d"]
 
 log = logging.getLogger("uvicorn.error")
 
@@ -53,16 +55,24 @@ def read_data(files: list[Path]) -> pd.DataFrame:
     if "audi_per_show" not in df.columns:
         df["audi_per_show"] = (df["audi_cnt"] / df["show_cnt"].where(df["show_cnt"] > 0)).round(1)
 
-    df = df[COLUMNS].copy()
+    # 7일 지표 등 clean.py가 만드는 컬럼이 없으면(샘플 데이터) 빈칸으로 둔다
+    df = df.reindex(columns=COLUMNS).copy()
     day = pd.to_datetime(df["date"])
     opened = pd.to_datetime(df["open_dt"], errors="coerce")
     df["date"] = day.dt.strftime("%Y-%m-%d")
     df["open_dt"] = opened.dt.strftime("%Y-%m-%d")
 
-    # 개봉 주차 = (조회 날짜 - 개봉일) // 7 + 1   (개봉일이 없으면 비워 둠)
-    df["open_week"] = ((day - opened).dt.days // 7 + 1).astype("Int64")
+    # 개봉 주차 = (조회 날짜 - 개봉일) // 7 + 1. clean.py 값이 있으면 그대로 쓴다 (같은 공식)
+    if df["week_since_open"].isna().all():
+        df["week_since_open"] = ((day - opened).dt.days // 7 + 1)
+    df["week_since_open"] = df["week_since_open"].astype("Int64")
+    df = df.drop_duplicates(subset=["date", "movie_cd"]).reset_index(drop=True)
 
-    return df.drop_duplicates(subset=["date", "movie_cd"]).reset_index(drop=True)
+    # 전날 값 붙이기: 같은 영화의 (날짜 - 1일) 행. 전날 Top10에 없었으면 빈칸
+    prev = df[["date", "movie_cd", *PREV_COLUMNS]].copy()
+    prev["date"] = (pd.to_datetime(prev["date"]) + pd.Timedelta(days=1)).dt.strftime("%Y-%m-%d")
+    prev = prev.rename(columns={c: f"{c}_prev" for c in PREV_COLUMNS})
+    return df.merge(prev, on=["date", "movie_cd"], how="left")
 
 
 class DataStore:
@@ -127,7 +137,11 @@ def get_dates():
 
 @app.get("/api/movies")
 def get_movies(target_date: date = Query(..., description="조회할 날짜 (YYYY-MM-DD)")):
-    """해당 날짜의 영화 목록(개봉 주차 포함)과 당일 평균 회당 관객 수."""
+    """해당 날짜의 영화 목록과 당일 평균 회당 관객 수.
+
+    각 영화에 개봉 주차(week_since_open)와 전날 기준 최근 7일 지표(*_prev)를 함께 담는다.
+    편성 판단(주차 필터, 확대/축소)은 화면(app.py)에서 한다.
+    """
     df = store.get()
     key = target_date.isoformat()
     rows = df[df["date"] == key].sort_values("rank")
@@ -139,69 +153,6 @@ def get_movies(target_date: date = Query(..., description="조회할 날짜 (YYY
         "count": len(rows),
         "day_avg_audi_per_show": day_average(rows),
         "movies": to_records(rows),
-    }
-
-
-BUFFER = 0.1  # 평균 대비 ±10% 구간은 '유지'
-
-DECISIONS = {
-    "expand": ("확대 권고", "상영 1회당 관객 수 우수, 상영 횟수 확대 추천"),
-    "keep": ("유지 권고", "당일 평균 수준의 상영 효율 유지"),
-    "reduce": ("축소 검토", "상영 1회당 관객 수 저조, 상영 횟수 축소 검토"),
-}
-
-
-def decide(audi_per_show: float, avg: float) -> str:
-    """회당 관객 수를 당일 평균과 비교해 3단계로 판정한다.
-
-    확대: > avg × 1.1 / 유지: avg × 0.9 이상 avg × 1.1 이하 / 축소: < avg × 0.9
-    """
-    if audi_per_show > avg * (1 + BUFFER):
-        return "expand"
-    if audi_per_show < avg * (1 - BUFFER):
-        return "reduce"
-    return "keep"
-
-
-@app.get("/api/recommendations")
-def get_recommendations(
-    target_date: date = Query(..., description="조회할 날짜 (YYYY-MM-DD)"),
-    week: int = Query(2, ge=1, description="판단할 개봉 주차 (기본 2주차)"),
-):
-    """해당 날짜, 해당 개봉 주차 영화의 상영 횟수 편성 권고."""
-    df = store.get()
-    key = target_date.isoformat()
-    day = df[df["date"] == key]
-    avg = day_average(day) if not day.empty else None
-    if avg is None:
-        raise HTTPException(status_code=404, detail=NO_DATA_MSG)
-
-    picked = day[(day["open_week"] == week) & day["audi_per_show"].notna()]
-    picked = picked.sort_values("audi_per_show", ascending=False)
-
-    items = []
-    for _, m in picked.iterrows():
-        code = decide(m["audi_per_show"], avg)
-        label, reason = DECISIONS[code]
-        items.append({
-            "movie_cd": m["movie_cd"],
-            "movie_nm": m["movie_nm"],
-            "open_dt": m["open_dt"],
-            "audi_per_show": float(m["audi_per_show"]),
-            "ratio_to_avg": round(float(m["audi_per_show"]) / avg, 2),
-            "decision": code,
-            "label": label,
-            "message": f"[{label}] {m['movie_nm']}: {reason}",
-        })
-
-    return {
-        "date": key,
-        "week": week,
-        "day_avg_audi_per_show": avg,
-        "upper": round(avg * (1 + BUFFER), 1),
-        "lower": round(avg * (1 - BUFFER), 1),
-        "count": len(items),
-        "recommendations": items,
     }
 
 
@@ -227,7 +178,7 @@ def get_trend(movie_cd: str = Query(..., description="영화코드")):
 
     day_avg = df.groupby("date").apply(day_average, include_groups=False).rename("day_avg_audi_per_show")
     rows = rows.join(day_avg, on="date")
-    cols = ["date", "rank", "open_week", "audi_cnt", "show_cnt", "audi_per_show", "day_avg_audi_per_show"]
+    cols = ["date", "rank", "week_since_open", "audi_cnt", "show_cnt", "audi_per_show", "day_avg_audi_per_show"]
     return {
         "movie_cd": movie_cd,
         "movie_nm": rows["movie_nm"].iloc[-1],
