@@ -229,7 +229,7 @@ def merge_all(box, info, hol, log):
     merged["holiday_name"] = merged["holiday_name"].fillna("")
 
     # ③ 파생 컬럼
-    dow = merged["date"].dt.dayofweek
+    dow = merged["date"].dt.day_of_week
     merged["weekday"] = dow.map(dict(enumerate("월화수목금토일")))
     merged["day_type"] = "평일"
     merged.loc[dow >= 5, "day_type"] = "주말"
