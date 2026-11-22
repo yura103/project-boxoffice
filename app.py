@@ -88,30 +88,57 @@ class ApiDown(Exception):
     """FastAPI 서버에 연결할 수 없음."""
 
 
+class ApiError(Exception):
+    """API가 오류를 돌려줌 (화면에 그대로 보여 줄 한국어 문구를 담는다)."""
+
+
 def api_get(path: str, **params):
-    """API를 호출한다. 데이터가 없으면(404) None을 돌려준다."""
+    """API를 호출한다. 데이터가 없으면(404) None, 그 밖의 오류는 ApiDown / ApiError."""
     try:
-        res = requests.get(f"{API_URL}{path}", params=params, timeout=5)
+        res = requests.get(f"{API_URL}{path}", params=params, timeout=10)
     except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
         raise ApiDown from e
+    except requests.exceptions.RequestException as e:
+        raise ApiError(f"API 요청을 보내지 못했습니다 ({type(e).__name__}).") from e
+
     if res.status_code == 404:
         return None
-    res.raise_for_status()
-    return res.json()
+    if res.status_code >= 400:
+        try:
+            detail = res.json().get("detail")
+        except ValueError:
+            detail = None
+        if res.status_code == 503:          # 서버에 데이터 파일이 없거나 읽을 수 없음
+            raise ApiError(f"서버에 데이터가 준비되지 않았습니다. {detail or 'python clean.py 를 실행해 주세요.'}")
+        if res.status_code == 422:
+            raise ApiError("조회 조건 형식이 올바르지 않습니다. 날짜나 영화를 다시 골라 주세요.")
+        raise ApiError(f"API 서버 오류가 났습니다 (응답 코드 {res.status_code}). 잠시 후 다시 시도해 주세요.")
+    try:
+        return res.json()
+    except ValueError as e:
+        raise ApiError("API 응답 형식이 올바르지 않습니다. API 서버 주소를 확인해 주세요.") from e
 
 
 def show_api_down():
     st.error(f"API 서버({API_URL})에 연결할 수 없습니다. 먼저 `uvicorn api:app --reload`를 실행해 주세요.")
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=60, show_spinner=False)
 def fetch_dates():
     return api_get("/api/dates")
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=60, show_spinner=False)
 def fetch_movie_list():
     return api_get("/api/movie-list")
+
+
+def fmt_int(x, default="-") -> str:
+    return default if x is None or pd.isna(x) else f"{int(x)}"
+
+
+def fmt_num(x, digits=1, default="-") -> str:
+    return default if x is None or pd.isna(x) else f"{x:.{digits}f}"
 
 
 def show_table(df: pd.DataFrame, cols: list[str]):
@@ -136,9 +163,19 @@ def decide(eff) -> str:
     return "keep"
 
 
+DAY_COLUMNS = ["rank", "movie_cd", "movie_nm", "open_dt", "week_since_open", "audi_cnt", "show_cnt", "audi_per_show",
+               "days_in_7d_prev", "audi_per_show_7d_prev", "efficiency_7d_prev", "scrn_cnt", "sales_amt"]
+
+
 def prepare_day(movies: list[dict], weeks: list[int]) -> pd.DataFrame:
     """당일 1~10위 전체를 순위순으로 두고, 선택 주차 영화에만 ⭐ 표시와 판정을 붙인다."""
-    df = pd.DataFrame(movies).sort_values("rank").reset_index(drop=True)
+    # 응답에 컬럼이 빠져 있어도(예전 형식 데이터) 화면이 깨지지 않게 빈칸으로 채운다
+    df = pd.DataFrame(movies).reindex(columns=DAY_COLUMNS)
+    for c in DAY_COLUMNS:
+        if c not in ("movie_cd", "movie_nm", "open_dt"):
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+    df["movie_nm"] = df["movie_nm"].fillna(df["movie_cd"]).fillna("(제목 없음)").astype(str)
+    df = df.sort_values("rank", na_position="last").reset_index(drop=True)
     df["is_target"] = df["week_since_open"].isin(weeks)
     df["decision"] = df["efficiency_7d_prev"].map(decide).where(df["is_target"])
     df["decision_label"] = df["decision"].map(DECISION).fillna("")
@@ -153,9 +190,9 @@ def render_cards(target: pd.DataFrame):
         card, reason = CARDS[m["decision"]]
         eff = m["efficiency_7d_prev"]
         detail = (
-            f"{int(m['week_since_open'])}주차 · 당일 {int(m['rank'])}위 · "
+            f"{fmt_int(m['week_since_open'])}주차 · 당일 {fmt_int(m['rank'])}위 · "
             f"최근 7일 상영 효율 {eff:.2f} (Top 10 평균 대비 {eff * 100:.0f}%) · "
-            f"최근 7일 회당 관객 수 {m['audi_per_show_7d_prev']:.1f}명"
+            f"최근 7일 회당 관객 수 {fmt_num(m['audi_per_show_7d_prev'])}명"
         )
         days = m.get("days_in_7d_prev")
         if pd.notna(days) and days < MIN_DAYS_7D:
@@ -175,26 +212,25 @@ def render_daily(info: dict):
     min_d = date.fromisoformat(info["min_date"])
     max_d = date.fromisoformat(info["max_date"])
 
-    c_date, c_week, c_btn = st.columns([3, 2, 1], vertical_alignment="bottom")
+    c_date, c_week = st.columns([3, 2], vertical_alignment="bottom")
     with c_date:
-        target = st.date_input("조회 날짜", value=max_d, min_value=min_d, max_value=max_d)
+        target = st.date_input("조회 날짜", value=max_d, min_value=min_d, max_value=max_d,
+                               help=f"조회 가능: {min_d} ~ {max_d}")
     with c_week:
         selected_week = st.selectbox(
             "개봉 주차", options=list(WEEK_OPTIONS),
             help="2~6주차 중 하나를 고릅니다. 1주차는 배급 계약상 의무 상영 기간, 7주차 이후는 장기 상영작이라 제외",
         )
-    with c_btn:
-        if st.button("조회", type="primary", width="stretch"):
-            st.session_state["target"] = target
 
-    if "target" not in st.session_state:
-        st.info(f"날짜를 고르고 **조회** 버튼을 눌러 주세요. (조회 가능: {min_d} ~ {max_d})")
+    if target is None:      # 날짜 칸을 비운 경우
+        st.info(f"날짜를 골라 주세요. (조회 가능: {min_d} ~ {max_d})")
         return
 
-    key = st.session_state["target"].isoformat()
-    data = api_get("/api/movies", target_date=key)
-    if not data or not data["movies"]:
-        st.warning(NO_DATA_MSG)
+    key = target.isoformat()
+    with st.spinner("불러오는 중..."):
+        data = api_get("/api/movies", target_date=key)
+    if not data or not data.get("movies"):
+        st.warning(NO_DATA_MSG)          # 범위 밖 날짜이거나 그날 데이터가 0건
         return
 
     week_name = selected_week
@@ -243,23 +279,27 @@ def render_daily(info: dict):
 
 
 # ── 2. 영화별 추이 ─────────────────────────────
-def render_trend():
+def render_trend(info: dict):
     st.subheader("📈 영화별 상영 1회당 관객 수 추이")
     movie_list = fetch_movie_list()
-    if not movie_list or not movie_list["movies"]:
+    movies = [m for m in (movie_list or {}).get("movies", []) if m.get("movie_cd")]
+    if not movies:
         st.warning(NO_DATA_MSG)
         return
 
-    names = {m["movie_cd"]: m["movie_nm"] for m in movie_list["movies"]}
-    movie_cd = st.selectbox("영화 선택", options=list(names), format_func=names.get,
+    names = {m["movie_cd"]: (m.get("movie_nm") or m["movie_cd"]) for m in movies}
+    movie_cd = st.selectbox("영화 선택", options=list(names), format_func=lambda c: names.get(c, c),
                             help="수집 기간 누적 관객 수가 많은 순서")
 
     trend = api_get("/api/trend", movie_cd=movie_cd)
-    if not trend or not trend["points"]:
+    if not trend or not trend.get("points"):
         st.warning(NO_DATA_MSG)
         return
 
-    pts = pd.DataFrame(trend["points"])
+    pts = pd.DataFrame(trend["points"]).reindex(
+        columns=["date", "rank", "week_since_open", "audi_cnt", "show_cnt", "audi_per_show", "day_avg_audi_per_show"])
+    for c in pts.columns.drop("date"):
+        pts[c] = pd.to_numeric(pts[c], errors="coerce")
 
     # Altair로 y축이 0부터 시작하고 상단이 잘리지 않도록 명시
     # 긴 형태(Long-form) 데이터로 변환
@@ -301,28 +341,36 @@ def render_trend():
     )
 
     st.altair_chart(chart, width="stretch")
-    st.caption(f"수집 기간 {len(fetch_dates()['dates'])}일 중 {len(pts)}일 박스오피스 순위에 포함된 날만 표시")
+    st.caption(f"수집 기간 {len(info.get('dates', []))}일 중 {len(pts)}일 박스오피스 순위에 포함된 날만 표시")
 
     show_table(pts, ["date", "rank", "week_since_open", "audi_cnt", "show_cnt",
                      "audi_per_show", "day_avg_audi_per_show"])
 
 
 # ── 화면 구성 ─────────────────────────────
-try:
+def main():
     info = fetch_dates()
-    if not info:
+    if not info or not info.get("min_date") or not info.get("max_date"):
         st.warning(NO_DATA_MSG)
-        st.stop()
+        return
     if info.get("source") == "sample":
         st.info(
-            f"📦 샘플 데이터({info['min_date']} ~ {info['max_date']}, {len(info['dates'])}일)로 실행 중입니다. "
+            f"📦 샘플 데이터({info['min_date']} ~ {info['max_date']}, {len(info.get('dates', []))}일)로 실행 중입니다. "
             "전체 기간을 보려면 `python clean.py`로 data/clean/을 만들어 주세요."
         )
 
     render_daily(info)
     st.divider()
-    render_trend()
+    render_trend(info)
+
+
+try:
+    main()
 except ApiDown:
     show_api_down()
-except requests.exceptions.RequestException as e:
-    st.error(f"데이터를 불러오지 못했습니다: {e}")
+except ApiError as e:
+    st.error(str(e))
+except Exception as e:  # 예상하지 못한 오류도 화면 전체가 멈추지 않게
+    st.error("화면을 그리는 중 예상하지 못한 오류가 났습니다. 새로고침하거나 날짜를 다시 골라 주세요.")
+    with st.expander("오류 자세히 보기"):
+        st.exception(e)

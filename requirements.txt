@@ -1,7 +1,9 @@
 requests
 python-dotenv
-pandas
+pandas>=2.2
 fastapi
 uvicorn
-streamlit
+streamlit>=1.51
+altair
 pytest
+httpx

@@ -357,3 +357,62 @@ def test_api는_컬럼이_빠진_예전_CSV도_멈추지_않는다(tmp_path):
     assert data.loc[0, "audi_per_show"] == 10.0
     assert data.loc[0, "week_since_open"] == 2
     assert pd.isna(data.loc[0, "efficiency_7d_prev"])           # 화면에서는 '판정 불가'
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    """빈 data/clean·data/sample 폴더를 가진 새 서버 (테스트마다 캐시 초기화)"""
+    from fastapi.testclient import TestClient
+    clean_dir, sample_dir = tmp_path / "clean", tmp_path / "sample"
+    clean_dir.mkdir()
+    sample_dir.mkdir()
+    monkeypatch.setattr(api, "CLEAN_DIR", clean_dir)
+    monkeypatch.setattr(api, "SAMPLE_DIR", sample_dir)
+    monkeypatch.setattr(api, "store", api.DataStore())
+    return TestClient(api.app), clean_dir, sample_dir
+
+
+def test_api_데이터_파일이_없으면_503과_안내(client):
+    c, _, _ = client
+    r = c.get("/api/dates")
+    assert r.status_code == 503 and "clean.py" in r.json()["detail"]
+
+
+def test_api_깨진_CSV나_필수_컬럼이_없으면_503(client):
+    c, clean_dir, _ = client
+    (clean_dir / "boxoffice_clean.csv").write_bytes(b"\xff\xfe\x00broken")
+    assert c.get("/api/dates").status_code == 503
+    pd.DataFrame({"date": ["2026-11-08"], "movie_nm": ["영화A"]}).to_csv(clean_dir / "boxoffice_clean.csv", index=False)
+    r = c.get("/api/dates")
+    assert r.status_code == 503 and "movie_cd" in r.json()["detail"]
+
+
+def test_api_형식이_틀린_행만_빼고_나머지는_서비스(client):
+    c, _, sample_dir = client
+    write_clean_like(sample_dir / "boxoffice_clean_sample_x.csv")
+    with open(sample_dir / "boxoffice_clean_sample_x.csv", "a", encoding="utf-8") as f:
+        f.write("날짜아님,2,B,영화B,2026-01-01,2,1,1,1,1,1.0,7,1.0,1.0\n")     # 날짜가 틀린 행
+    r = c.get("/api/dates")
+    assert r.status_code == 200 and r.json()["dates"] == ["2026-01-08"] and r.json()["source"] == "sample"
+    movies = c.get("/api/movies", params={"target_date": "2026-01-08"}).json()["movies"]
+    assert [m["movie_cd"] for m in movies] == ["A"]
+
+
+def test_api_범위_밖_날짜는_404_형식_오류는_422(client):
+    c, _, sample_dir = client
+    write_clean_like(sample_dir / "boxoffice_clean_sample_x.csv")
+    r = c.get("/api/movies", params={"target_date": "2027-01-01"})
+    assert r.status_code == 404 and r.json()["detail"] == "조건에 맞는 데이터가 없습니다"
+    assert c.get("/api/movies", params={"target_date": "2026-13-45"}).status_code == 422
+    assert c.get("/api/movies").status_code == 422
+    assert c.get("/api/trend", params={"movie_cd": "없는코드"}).status_code == 404
+    assert c.get("/api/trend", params={"movie_cd": ""}).status_code == 422
+
+
+def test_api_데이터가_있다가_깨지면_직전_데이터를_계속_쓴다(client):
+    c, clean_dir, _ = client
+    write_clean_like(clean_dir / "boxoffice_clean.csv")
+    assert c.get("/api/dates").status_code == 200
+    (clean_dir / "boxoffice_clean.csv").write_bytes(b"\xff\xfe\x00broken!!")   # clean.py가 쓰는 도중 같은 상황
+    r = c.get("/api/dates")
+    assert r.status_code == 200 and r.json()["dates"] == ["2026-01-08"]
