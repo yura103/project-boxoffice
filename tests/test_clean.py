@@ -101,6 +101,16 @@ def test_재개봉작은_정리_단계에서_제거하고_기록한다():
     assert log["box_raw"] - log["dup_exact"] - log["dup_key"] - log["na"] - log["rerelease"] == log["box_clean"]
 
 
+def test_개봉일이_빈_행은_지우지_않고_건수를_기록한다():
+    no_open = ["2026-11-01", "3", "20260003", "영화C", "", "1000", "10", "1", "5"]   # 개봉일 빈칸 → 남김
+    log = {}
+    out = clean.clean_boxoffice(make_box([ROW_A, ROW_B, no_open]), log)
+    assert "20260003" in set(out["movie_cd"])
+    assert log["na"] == 0                      # 개봉일은 필수값이 아니라 제거 건수에 들어가지 않음
+    assert log["no_open_dt"] == 1
+    assert list(log["no_open_dt_rows"]["movie_nm"]) == ["영화C"]
+
+
 def test_상영_1회당_관객수_계산():
     zero_show = ["2026-11-01", "3", "20260003", "영화C", "2026-10-01", "1000", "10", "1", "0"]  # 상영 0회
     log = {}

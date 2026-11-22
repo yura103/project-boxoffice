@@ -147,6 +147,10 @@ def clean_boxoffice(box, log):
     log["rerelease"] = int(is_rerelease.sum())
     box = box[~is_rerelease]
 
+    # 개봉일이 빈 행 : 지우지 않고 남긴다 (개봉 주차만 빈칸이 됨). 검증표에 건수와 영화 이름을 적기 위해 기록
+    log["no_open_dt_rows"] = box[to_date(box["open_dt"]).isna()]
+    log["no_open_dt"] = len(log["no_open_dt_rows"])
+
     for col in NUMBERS:
         if col in box.columns and box[col].notna().all():
             box[col] = box[col].astype("int64")
@@ -323,6 +327,8 @@ def write_report(merged, log, source_name, files):
     rr = log["rerelease_rows"]
     rr_names = ", ".join(sorted(rr["movie_nm"].dropna().unique())) if len(rr) else "없음"
     odd_days = per_day[per_day != TOP_N]
+    no_open = log["no_open_dt_rows"].groupby("movie_nm").size()
+    no_open_names = ", ".join(f"{name} {n}행" for name, n in no_open.items())
 
     def zero(n, how):
         return f"0건 — 확인 방법: {how}" if n == 0 else f"{n}건"
@@ -350,6 +356,8 @@ def write_report(merged, log, source_name, files):
         f"- 기대 행 수: {days}일 × {TOP_N}편 − 재개봉작 {log['rerelease']}행 = {days * TOP_N - log['rerelease']}행 → 실제 {log['box_clean']}행",
         f"- 재개봉작을 빼기 전 하루 {TOP_N}편이 아닌 날: " + (", ".join(f"{d}({n}편)" for d, n in odd_days.items()) if len(odd_days) else "없음"),
         "- 기간 중 빠진 날짜: " + (", ".join(str(d) for d in missing_days) if missing_days else "없음"),
+        (f"- 개봉일 빈칸: {log['no_open_dt']}행 ({no_open_names}) → 제거하지 않고 개봉 주차(week_since_open)를 빈칸으로 둠"
+         if log["no_open_dt"] else "- 개봉일 빈칸: 0행 — 확인 방법: open_dt를 날짜로 바꾼 뒤 `isna().sum()`이 0"),
         "",
         "## ② 영화 상세정보 결합 (영화코드 기준) : 전체 = 성공 + 실패",
         "",
