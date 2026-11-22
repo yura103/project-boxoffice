@@ -26,19 +26,22 @@ pip install -r requirements.txt
 
 ## 실행
 
-인증키가 없어도 `data/sample/`의 샘플 데이터로 실행됩니다.
-
 ```bash
 uvicorn api:app --reload        # API 서버
 streamlit run app.py            # 화면 (다른 터미널에서)
 ```
 
-직접 수집하려면 `.env.example`을 복사해 `.env`로 이름을 바꾸고 키를 넣은 뒤 실행합니다.
+서버는 `data/clean/boxoffice_clean.csv`를 읽고, 없으면 `data/sample/`의 샘플을 읽습니다.
 
-```bash
-python collect.py
-python clean.py
-```
+| 상황 | 할 일 | 화면에 나오는 기간 |
+|---|---|---|
+| 인증키 없음, 정리도 안 함 | 바로 실행 | 샘플 30일 (2026-10-17 ~ 11-15) |
+| 인증키 없음, 전체 기간을 보고 싶음 | `python clean.py` (저장소의 `data/raw/`로 정리) | 전체 182일 (2026-05-18 ~ 11-15) |
+| 새로 수집 | `.env.example`을 복사해 `.env`에 키를 넣고 `python collect.py` → `python clean.py` | 수집한 기간 |
+
+- 샘플은 정리가 끝난 결과(전체 기간으로 계산한 7일 지표 포함)라 샘플 첫날부터 판정 카드가 나옵니다.
+- 샘플을 다시 만들려면 `python clean.py --make-sample` (마지막 30일, 예전 샘플은 지워짐).
+- `data/clean/`은 git에 올리지 않습니다 (`.gitignore`).
 
 ## 폴더 구조
 
@@ -47,7 +50,9 @@ collect.py        수집 (박스오피스·공휴일·상세정보)
 clean.py          정리·결합
 api.py            FastAPI 서버
 app.py            Streamlit 화면
-data/sample/      인증키 없이 실행할 때 쓰는 샘플 데이터
+data/raw/         수집 원본 (박스오피스·공휴일·상세정보 CSV)
+data/clean/       정리 결과 (clean.py가 만듦, git 제외)
+data/sample/      data/clean이 없을 때 서버가 쓰는 정리된 30일 샘플
 reports/          건수 검증표 (count_check.md)
 docs/prompts.md   AI와 작업한 과정 기록
 tests/            테스트
