@@ -4,8 +4,10 @@
     pytest -v
 
 A. 함수 테스트  : 일부러 문제를 넣은 작은 표로 clean.py 함수가 제대로 고치는지 확인 (데이터 파일 없이 실행됨)
+                 (전날(D-1)까지 최근 7일 지표, 30일 샘플 만들기 포함)
 B. 결과 테스트  : clean.py가 만든 data/clean/boxoffice_clean.csv 가 규칙을 지키는지 확인
                  (먼저 python clean.py 를 실행해야 함. 파일이 없으면 건너뜀)
+C. api.py 테스트 : data/clean 이 없으면 data/sample 을 읽는지, 예전 형식 CSV에도 멈추지 않는지 (데이터 파일 없이 실행됨)
 """
 import sys
 from pathlib import Path
@@ -15,6 +17,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import api  # noqa: E402
 import clean  # noqa: E402
 
 
@@ -145,6 +148,21 @@ def test_저장_컬럼에_화면이_쓰지_않는_옛_컬럼이_없다():
     assert {"days_in_7d_prev", "audi_per_show_7d_prev", "efficiency_7d_prev", "week_since_open"} <= set(clean.OUT_COLS)
 
 
+def test_샘플은_마지막_30일만_남기고_예전_샘플은_지운다(tmp_path, monkeypatch):
+    monkeypatch.setattr(clean, "SAMPLE_DIR", tmp_path)
+    (tmp_path / "boxoffice_20261108_20261114.csv").write_text("old", encoding="utf-8")
+    (tmp_path / ".gitkeep").write_text("", encoding="utf-8")
+    out = pd.DataFrame({"date": pd.date_range("2026-01-01", periods=40).strftime("%Y-%m-%d"), "movie_cd": "A"})
+
+    clean.make_sample(out, days=30)
+
+    csvs = sorted(p.name for p in tmp_path.glob("*.csv"))
+    assert csvs == ["boxoffice_clean_sample_20260111_20260209.csv"]   # 예전 샘플은 지워짐
+    assert (tmp_path / ".gitkeep").exists()
+    saved = pd.read_csv(tmp_path / csvs[0], encoding="utf-8-sig")
+    assert saved["date"].nunique() == 30 and saved["date"].min() == "2026-01-11"
+
+
 def test_키_중복이면_가장_나중에_수집한_값을_남긴다():
     old = make_box([ROW_A]).assign(fetched_at="2026-11-16T09:00:00")
     new = make_box([ROW_A]).assign(fetched_at="2026-11-19T06:00:00")
@@ -193,6 +211,17 @@ def test_수집_초기라_7일이_안_차면_빈칸():
     m = merged_days(rows)
     assert len(m) == 7
     assert m["days_in_7d_prev"].isna().all() and m["efficiency_7d_prev"].isna().all()
+
+
+def test_Top10_일수가_적으면_그_날들만으로_계산():
+    # 11/1~11/7 영화A 매일(회당 1명), 영화D는 11/5·11/6 이틀만 Top10(회당 4명) → 11/8의 최근 7일 = 11/1~11/7
+    rows = [[f"2026-11-{i:02d}", "1", "20260001", "영화A", "2026-10-25", "0", "100", "1", "100"] for i in range(1, 9)]
+    rows += [[f"2026-11-{i:02d}", "2", "20260004", "영화D", "2026-10-25", "0", "400", "1", "100"] for i in (5, 6, 8)]
+    d = on(merged_days(rows), "2026-11-08").loc["20260004"]
+    assert d["days_in_7d_prev"] == 2
+    assert d["audi_per_show_7d_prev"] == 4.0
+    # 11/1~11/7 전체: 관객 100×7 + 400×2 = 1,500 / 상영 100×9 = 900 → 1.67명, D 효율 = 4 ÷ 1.67
+    assert d["efficiency_7d_prev"] == round(4 / (1500 / 900), 2)
 
 
 def test_7일_창은_8일_전_데이터를_포함하지_않음():
@@ -290,3 +319,41 @@ def test_최근_7일_효율을_다시_계산해도_같음(df):
         a, s = per.loc[r["movie_cd"]]
         assert abs(r["efficiency_7d_prev"] - (a / s) / base) < 0.0051
         assert abs(r["audi_per_show_7d_prev"] - a / s) < 0.051
+
+
+# ── C. api.py 데이터 읽기 (data/clean 이 없으면 data/sample) ─────────────────────────────
+
+def write_clean_like(path, day="2026-01-08"):
+    pd.DataFrame([{
+        "date": day, "rank": 1, "movie_cd": "A", "movie_nm": "영화A", "open_dt": "2025-12-28",
+        "week_since_open": 2, "sales_amt": 1000, "audi_cnt": 100, "scrn_cnt": 5, "show_cnt": 10,
+        "audi_per_show": 10.0, "days_in_7d_prev": 7, "audi_per_show_7d_prev": 12.0, "efficiency_7d_prev": 1.2,
+    }]).to_csv(path, index=False, encoding="utf-8-sig")
+
+
+def test_api는_data_clean이_없으면_샘플을_읽는다(tmp_path, monkeypatch):
+    clean_dir, sample_dir = tmp_path / "clean", tmp_path / "sample"
+    clean_dir.mkdir()
+    sample_dir.mkdir()
+    write_clean_like(sample_dir / "boxoffice_clean_sample_x.csv")
+    monkeypatch.setattr(api, "CLEAN_DIR", clean_dir)
+    monkeypatch.setattr(api, "SAMPLE_DIR", sample_dir)
+
+    files, source = api.data_files()
+    assert source == "sample" and len(files) == 1
+    data = api.read_data(files)
+    assert data.loc[0, "efficiency_7d_prev"] == 1.2 and data.loc[0, "week_since_open"] == 2
+
+    write_clean_like(clean_dir / "boxoffice_clean.csv")       # data/clean 이 생기면 그쪽을 우선
+    assert api.data_files()[1] == "clean"
+
+
+def test_api는_컬럼이_빠진_예전_CSV도_멈추지_않는다(tmp_path):
+    old = tmp_path / "old.csv"
+    pd.DataFrame([{"date": "2026-11-08", "rank": 1, "movie_cd": "A", "movie_nm": "영화A",
+                   "open_dt": "2026-10-28", "sales_amt": 1, "audi_cnt": 100, "scrn_cnt": 1, "show_cnt": 10}]
+                 ).to_csv(old, index=False, encoding="utf-8-sig")
+    data = api.read_data([old])
+    assert data.loc[0, "audi_per_show"] == 10.0
+    assert data.loc[0, "week_since_open"] == 2
+    assert pd.isna(data.loc[0, "efficiency_7d_prev"])           # 화면에서는 '판정 불가'
