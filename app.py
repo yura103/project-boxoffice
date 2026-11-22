@@ -212,23 +212,21 @@ def render_daily(info: dict):
     min_d = date.fromisoformat(info["min_date"])
     max_d = date.fromisoformat(info["max_date"])
 
-    c_date, c_week, c_btn = st.columns([3, 2, 1], vertical_alignment="bottom")
+    c_date, c_week = st.columns([3, 2], vertical_alignment="bottom")
     with c_date:
-        target = st.date_input("조회 날짜", value=max_d, min_value=min_d, max_value=max_d)
+        target = st.date_input("조회 날짜", value=max_d, min_value=min_d, max_value=max_d,
+                               help=f"조회 가능: {min_d} ~ {max_d}")
     with c_week:
         selected_week = st.selectbox(
             "개봉 주차", options=list(WEEK_OPTIONS),
             help="2~6주차 중 하나를 고릅니다. 1주차는 배급 계약상 의무 상영 기간, 7주차 이후는 장기 상영작이라 제외",
         )
-    with c_btn:
-        if st.button("조회", type="primary", width="stretch"):
-            st.session_state["target"] = target
 
-    if "target" not in st.session_state:
-        st.info(f"날짜를 고르고 **조회** 버튼을 눌러 주세요. (조회 가능: {min_d} ~ {max_d})")
+    if target is None:      # 날짜 칸을 비운 경우
+        st.info(f"날짜를 골라 주세요. (조회 가능: {min_d} ~ {max_d})")
         return
 
-    key = st.session_state["target"].isoformat()
+    key = target.isoformat()
     with st.spinner("불러오는 중..."):
         data = api_get("/api/movies", target_date=key)
     if not data or not data.get("movies"):
