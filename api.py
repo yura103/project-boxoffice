@@ -17,7 +17,7 @@
 
 오류 응답
     404 조건에 맞는 데이터 없음 (범위 밖 날짜, 없는 영화코드)
-    422 입력 형식 오류 (날짜 형식 등, FastAPI가 자동 처리)
+    422 입력 형식 오류 (날짜 형식, 빈 영화코드 → 한국어 안내)
     503 데이터 파일이 없거나 읽을 수 없음 (clean.py 실행 필요)
 """
 import logging
@@ -27,6 +27,7 @@ from pathlib import Path
 
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 ROOT = Path(__file__).resolve().parent
@@ -165,12 +166,37 @@ def day_average(rows: pd.DataFrame) -> float | None:
 app = FastAPI(title="영화 상영 횟수 조정 도우미 API")
 
 
+def msg(text: str) -> dict:
+    """/docs 에 보여 줄 오류 응답 설명과 예시"""
+    return {"description": text, "content": {"application/json": {"example": {"detail": text}}}}
+
+
+ERR_503 = msg("데이터 파일이 없거나 읽을 수 없습니다. python clean.py 를 실행해 주세요.")
+ERR_404 = msg(NO_DATA_MSG)
+ERR_422_DATE = msg("날짜는 YYYY-MM-DD 형식의 실제 날짜로 넣어 주세요. 예: 2026-11-14")
+ERR_422_MOVIE = msg("영화코드를 넣어 주세요. 예: 20261807")
+
+
 @app.exception_handler(DataError)
 def data_error_handler(_: Request, exc: DataError):
     return JSONResponse(status_code=503, content={"detail": str(exc)})
 
 
-@app.get("/api/dates")
+# 입력 형식 오류(422)도 영어 원문 대신 한국어 안내로 돌려준다
+INPUT_HELP = {
+    "target_date": "날짜는 YYYY-MM-DD 형식의 실제 날짜로 넣어 주세요. 예: 2026-11-14",
+    "movie_cd": "영화코드를 넣어 주세요. 예: 20261807",
+}
+
+
+@app.exception_handler(RequestValidationError)
+def validation_error_handler(_: Request, exc: RequestValidationError):
+    fields = [e["loc"][-1] for e in exc.errors() if e.get("loc")]
+    messages = [INPUT_HELP.get(f, f"{f} 값의 형식이 올바르지 않습니다.") for f in dict.fromkeys(fields)]
+    return JSONResponse(status_code=422, content={"detail": " / ".join(messages) or "입력 형식이 올바르지 않습니다."})
+
+
+@app.get("/api/dates", responses={404: ERR_404, 503: ERR_503})
 def get_dates():
     """조회 가능한 날짜 범위 (화면에서 날짜 선택 범위로 사용)와 데이터 출처(clean / sample)."""
     dates = sorted(store.get()["date"].unique())
@@ -179,7 +205,7 @@ def get_dates():
     return {"min_date": dates[0], "max_date": dates[-1], "dates": dates, "source": store.source}
 
 
-@app.get("/api/movies")
+@app.get("/api/movies", responses={404: ERR_404, 422: ERR_422_DATE, 503: ERR_503})
 def get_movies(target_date: date = Query(..., description="조회할 날짜 (YYYY-MM-DD)")):
     """해당 날짜의 영화 목록과 당일 평균 회당 관객 수.
 
@@ -200,7 +226,7 @@ def get_movies(target_date: date = Query(..., description="조회할 날짜 (YYY
     }
 
 
-@app.get("/api/movie-list")
+@app.get("/api/movie-list", responses={503: ERR_503})
 def get_movie_list():
     """수집 기간에 한 번이라도 나온 영화 목록 (누적 관객 수 많은 순)."""
     df = store.get()
@@ -212,7 +238,7 @@ def get_movie_list():
     return {"count": len(movies), "movies": to_records(movies)}
 
 
-@app.get("/api/trend")
+@app.get("/api/trend", responses={404: ERR_404, 422: ERR_422_MOVIE, 503: ERR_503})
 def get_trend(movie_cd: str = Query(..., min_length=1, max_length=20, description="영화코드")):
     """선택한 영화의 날짜별 추이 (당일 평균 회당 관객 수도 함께)."""
     df = store.get()
