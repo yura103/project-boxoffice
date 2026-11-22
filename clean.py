@@ -6,15 +6,16 @@ collect.py가 받은 박스오피스(+ 상세정보, 공휴일)를 정리하고 
 
 사용법 (프로젝트 맨 위 폴더에서)
     python clean.py                 # 정리·결합 + 건수 검증표 만들기
-    python clean.py --make-sample   # 위 작업 + data/sample 에 3일치 샘플 만들기
+    python clean.py --make-sample   # 위 작업 + data/sample 에 마지막 30일 정리 결과 샘플 만들기
 
-읽는 파일 (data/raw 를 먼저 찾고, 없으면 data/sample)
+읽는 파일 (data/raw)
     boxoffice_*.csv    박스오피스  (필수. 여러 개면 전부 합쳐서 씀)
     movie_info*.csv    영화 상세정보 (있으면 영화코드로 결합)
     holidays*.csv      공휴일       (있으면 날짜로 결합)
 
 만드는 파일
     data/clean/boxoffice_clean.csv   서버(api.py)와 화면(app.py)이 쓰는 정리된 표
+    data/sample/boxoffice_clean_sample_*.csv  (--make-sample) data/clean 이 없을 때 api.py가 쓰는 30일 샘플
     reports/count_check.md               건수 검증표
     reports/unmatched_movies.csv         상세정보와 매칭에 실패한 행
 
@@ -44,6 +45,19 @@ NUMBERS = ["rank", "sales_amt", "audi_cnt", "scrn_cnt", "show_cnt"]
 TOP_N = 10                                          # 일별 박스오피스는 하루 10편
 WINDOW = 7                                          # 편성 판단에 쓰는 기간 (최근 7일)
 RERELEASE_DAYS = 366                                # 개봉 후 이 날수를 넘으면 재개봉작으로 보고 제거
+SAMPLE_DAYS = 30                                    # --make-sample 로 만드는 샘플 기간 (마지막 30일)
+
+# 전날(D-1)까지 최근 7일 지표 (add_window_columns 참고). api.py·app.py가 편성 판단에 쓴다
+WINDOW_COLS = ["days_in_7d_prev", "audi_per_show_7d_prev", "efficiency_7d_prev"]
+
+# 저장할 컬럼 (api.py·app.py가 쓰는 값 + 결합 결과 확인용 상세정보·공휴일)
+OUT_COLS = [
+    "date", "weekday", "day_type", "is_holiday", "holiday_name",
+    "rank", "movie_cd", "movie_nm", "open_dt", "days_since_open", "week_since_open",
+    "genre_nm", "nation_nm", "watch_grade_nm",
+    "audi_cnt", "show_cnt", "audi_per_show", "sales_amt", "scrn_cnt",
+    *WINDOW_COLS,
+]
 
 # API 원래 이름(camelCase)으로 저장된 파일이 와도 우리 이름(snake_case)으로 맞춰 준다
 RENAME = {
@@ -62,11 +76,11 @@ INFO_COLS = ["genre_nm", "nation_nm", "watch_grade_nm"]
 # 1. 파일 찾기와 읽기
 # ─────────────────────────────────────────────
 def pick_folder():
-    """data/raw 에 박스오피스가 있으면 raw, 없으면 sample"""
-    for folder, name in [(RAW_DIR, "실제 수집 데이터 (data/raw)"), (SAMPLE_DIR, "샘플 데이터 (data/sample)")]:
-        if list(folder.glob(BOX_PATTERN)):
-            return folder, name
-    sys.exit("❌ data/raw 와 data/sample 어디에도 boxoffice_*.csv 가 없습니다. collect.py를 먼저 실행하세요.")
+    """원본은 data/raw 에서만 읽는다 (data/sample 은 이미 정리된 결과라 다시 정리하지 않음)"""
+    if list(RAW_DIR.glob(BOX_PATTERN)):
+        return RAW_DIR, "실제 수집 데이터 (data/raw)"
+    sys.exit("❌ data/raw 에 boxoffice_*.csv 가 없습니다. collect.py를 먼저 실행하세요. "
+             "(정리 없이 화면만 보려면 data/sample 의 샘플로 api.py를 바로 실행하면 됩니다)")
 
 
 def read_all(folder, pattern):
@@ -225,111 +239,66 @@ def merge_all(box, info, hol, log):
         merged["audi_per_show"] = (merged["audi_cnt"] / merged["show_cnt"].where(merged["show_cnt"] > 0)).round(1)
     else:
         merged["audi_per_show"] = pd.NA
-    # (검증용) 평균 관람료 = 매출액 ÷ 관객수. 특별관처럼 튀는 값을 찾는 데 씀
-    merged["avg_price"] = (merged["sales_amt"] / merged["audi_cnt"].where(merged["audi_cnt"] > 0)).round(0)
     # 개봉 경과일과 주차 : 개봉일 = 1일째, 1~7일째 = 1주차, 8~14일째 = 2주차
     # (개봉일 전 유료 시사회 상영은 0 이하가 되어 0주차로 표시. 개봉일이 비어 있으면 빈칸)
     days = (merged["date"] - to_date(merged["open_dt"])).dt.days + 1
     merged["days_since_open"] = days.astype("Int64")
     merged["week_since_open"] = ((days.clip(lower=0) + 6) // 7).astype("Int64")
 
-    # 같은 날 Top10 안에서의 비중 (%) : 상영을 얼마나 받았나 vs 관객을 얼마나 모았나
-    if "show_cnt" in merged.columns:
-        day_show = merged.groupby("date")["show_cnt"].transform("sum")
-        day_audi = merged.groupby("date")["audi_cnt"].transform("sum")
-        merged["show_share"] = (merged["show_cnt"] / day_show.where(day_show > 0) * 100).round(1)
-        merged["audi_share"] = (merged["audi_cnt"] / day_audi.where(day_audi > 0) * 100).round(1)
-        # 상영 효율 지수 = 이 영화의 상영 1회당 관객 수 ÷ 그날 Top10 전체의 상영 1회당 관객 수
-        # 1보다 크면 평균보다 상영 1회에 관객이 많이 든 영화, 1보다 작으면 적게 든 영화
-        day_per_show = day_audi / day_show.where(day_show > 0)
-        # 반올림하기 전 값으로 나눠야 오차가 생기지 않는다
-        raw_per_show = merged["audi_cnt"] / merged["show_cnt"].where(merged["show_cnt"] > 0)
-        merged["efficiency"] = (raw_per_show / day_per_show).round(2)
-
+    # 편성 판단용: 전날(D-1)까지 최근 7일 상영 효율 등 (1주차 영화도 행은 남기고 값만 빈칸)
     merged = add_window_columns(merged)
     log["merged"] = len(merged)
     return merged
 
 
 def add_window_columns(merged, window=WINDOW):
-    """각 행(영화 × 날짜)에 '이번 주(최근 7일)'와 '전주(그 직전 7일)' 값을 붙인다.
+    """각 행(영화 × 기준일 D)에 '전날(D-1)까지 최근 7일' 값을 붙인다.
 
-    이번 주 = 기준일 포함 최근 7일 (기준일 11/14 → 11/8~11/14)
-    전주     = 그 직전 7일            (기준일 11/14 → 11/1~11/7)
-    두 기간 모두 연속 7일이라 주말이 한 번씩 들어가 요일 영향이 같다.
+    최근 7일 = D-7 ~ D-1   (기준일 11/14 → 11/7 ~ 11/13)  ← 당일(D)은 넣지 않는다
+    편성 담당자는 당일 영업이 끝나기 전에 판단하므로, 이미 확정된 전날까지의 실적만 쓴다.
+    연속 7일이라 요일이 한 번씩 들어가 요일 영향이 보정된다.
 
-    - audi_avg_7d       : 이번 주 하루 평균 관객 수 = 이번 주 관객 합 ÷ 이번 주 Top10에 든 날 수
-    - audi_avg_prev7d   : 전주 하루 평균 관객 수
-    - audi_change_7d    : 전주 대비 증감률(%) = (이번 주 ÷ 전주 − 1) × 100. 전주 데이터가 없으면 빈칸
-    - days_in_7d / days_in_prev7d : 각 주에 Top10에 든 날 수 (적으면 평균을 믿기 어려움)
-    - efficiency_7d     : 이번 주 상영 효율 지수 (같은 7일 Top10 평균 대비, 참고용)
+    - days_in_7d_prev        : 최근 7일 중 이 영화가 Top10에 든 날 수 (0~7, 적으면 화면에서 '참고용')
+    - audi_per_show_7d_prev  : 최근 7일 회당 관객 수 = 관객 합 ÷ 상영 횟수 합
+    - efficiency_7d_prev     : 최근 7일 상영 효율 = audi_per_show_7d_prev ÷ 같은 7일 Top10 전체의 회당 관객 수 (1.0 = 평균)
+
+    빈칸(NaN) 규칙 — 행은 지우지 않는다
+    - 7일 중 수집하지 않은 날이 있으면(수집 시작 직후 등) 값은 모두 빈칸 (일부 날짜만으로 평균을 내지 않음)
+    - 기간은 온전한데 영화가 그 7일 동안 Top10에 없었으면(개봉 첫날 등) 일수는 0, 나머지는 빈칸
     """
-    cols = ["days_in_7d", "window_days_7d", "audi_7d", "show_7d", "audi_avg_7d", "audi_per_show_7d", "efficiency_7d",
-            "days_in_prev7d", "window_days_prev7d", "audi_prev7d", "audi_avg_prev7d", "audi_change_7d"]
+    merged = merged.copy()
     if "show_cnt" not in merged.columns:
-        for c in cols:
+        for c in WINDOW_COLS:
             merged[c] = pd.NA
         return merged
 
-    merged = merged.copy()
     all_dates = set(merged["date"].dropna().unique())
 
     def window_stats(end):
-        start = end - pd.Timedelta(days=window - 1)
-        win = merged[(merged["date"] >= start) & (merged["date"] <= end)]
+        """end를 끝점으로 한 7일. 7일이 모두 수집된 기간이 아니면 None"""
+        days = pd.date_range(end - pd.Timedelta(days=window - 1), end)
+        if not all(d in all_dates for d in days):
+            return None
+        win = merged[merged["date"].isin(days)]
         per_movie = win.groupby("movie_cd").agg(days=("date", "count"), audi=("audi_cnt", "sum"), show=("show_cnt", "sum"))
         total_show = win["show_cnt"].sum()
-        base = win["audi_cnt"].sum() / total_show if total_show > 0 else float("nan")
-        n_days = sum(1 for d in pd.date_range(start, end) if d in all_dates)
-        return per_movie, base, n_days
+        per_movie["base"] = win["audi_cnt"].sum() / total_show if total_show > 0 else float("nan")
+        return per_movie
 
+    empty = pd.DataFrame(columns=["days", "audi", "show", "base"], dtype="float64")
     rows = []
     for d in sorted(all_dates):
-        cur, base, n_cur = window_stats(d)
-        prev, _, n_prev = window_stats(d - pd.Timedelta(days=window))
-        today = merged.loc[merged["date"] == d, ["movie_cd"]]
-        today = today.join(cur.add_suffix("_c"), on="movie_cd").join(prev.add_suffix("_p"), on="movie_cd")
-        today["base"], today["window_days_7d"], today["window_days_prev7d"] = base, n_cur, n_prev
+        stats = window_stats(d - pd.Timedelta(days=1))
+        today = merged.loc[merged["date"] == d, ["movie_cd"]].join(empty if stats is None else stats, on="movie_cd")
+        if stats is not None:                                # 기간은 온전한데 영화가 없었으면 0일
+            today["days"] = today["days"].fillna(0)
         rows.append(today)
 
     w = pd.concat(rows)
-    w["days_in_7d"], w["audi_7d"], w["show_7d"] = w["days_c"], w["audi_c"], w["show_c"]
-    w["audi_avg_7d"] = (w["audi_c"] / w["days_c"]).round(0)
-    w["audi_per_show_7d"] = (w["audi_c"] / w["show_c"].where(w["show_c"] > 0)).round(1)
-    w["efficiency_7d"] = ((w["audi_c"] / w["show_c"].where(w["show_c"] > 0)) / w["base"]).round(2)
-    w["days_in_prev7d"] = w["days_p"].fillna(0)
-    w["audi_prev7d"] = w["audi_p"]
-    w["audi_avg_prev7d"] = (w["audi_p"] / w["days_p"]).round(0)
-    w["audi_change_7d"] = ((w["audi_c"] / w["days_c"]) / (w["audi_p"] / w["days_p"]) * 100 - 100).round(1)
-    for c in cols:
-        merged[c] = w[c]
-    for c in ["days_in_7d", "window_days_7d", "audi_7d", "show_7d", "days_in_prev7d", "window_days_prev7d", "audi_prev7d"]:
-        merged[c] = merged[c].astype("Int64")
-    for c in ["audi_avg_7d", "audi_avg_prev7d"]:
-        merged[c] = merged[c].astype("Int64")
-    return merged
-
-    merged = merged.copy()
-    rows = []
-    for d in sorted(merged["date"].dropna().unique()):
-        start = d - pd.Timedelta(days=window - 1)
-        win = merged[(merged["date"] >= start) & (merged["date"] <= d)]
-        total_audi, total_show = win["audi_cnt"].sum(), win["show_cnt"].sum()
-        base = total_audi / total_show if total_show > 0 else float("nan")
-        per_movie = win.groupby("movie_cd").agg(
-            days_in_7d=("date", "count"), audi_7d=("audi_cnt", "sum"), show_7d=("show_cnt", "sum"))
-        today = merged.loc[merged["date"] == d, ["movie_cd"]].join(per_movie, on="movie_cd")
-        today["window_days_7d"] = win["date"].nunique()
-        today["base"] = base
-        rows.append(today)
-
-    w = pd.concat(rows)
-    w["audi_per_show_7d"] = (w["audi_7d"] / w["show_7d"].where(w["show_7d"] > 0)).round(1)
-    w["efficiency_7d"] = ((w["audi_7d"] / w["show_7d"].where(w["show_7d"] > 0)) / w["base"]).round(2)
-    for c in cols:
-        merged[c] = w[c]
-    for c in ["days_in_7d", "window_days_7d", "audi_7d", "show_7d"]:
-        merged[c] = merged[c].astype("Int64")
+    show = w["show"].where(w["show"] > 0)
+    merged["days_in_7d_prev"] = w["days"].astype("Float64").round(0).astype("Int64")
+    merged["audi_per_show_7d_prev"] = (w["audi"] / show).round(1)
+    merged["efficiency_7d_prev"] = (w["audi"] / show / w["base"]).round(2)   # 반올림 전 값으로 나눔
     return merged
 
 
@@ -419,13 +388,15 @@ def write_report(merged, log, source_name, files):
         f"- 계산한 행: {int(merged['audi_per_show'].notna().sum())} / 계산 못 한 행(상영 횟수 0 또는 빈칸): {int(merged['audi_per_show'].isna().sum())}",
         "- 계산식: audi_per_show = audi_cnt ÷ show_cnt (소수 첫째 자리 반올림)",
         "",
-        f"## ⑤ 이번 주와 전주 비교 (편성 판단용, {WINDOW}일씩)",
+        f"## ⑤ 전날(D-1)까지 최근 {WINDOW}일 지표 (편성 판단용)",
         "",
-        "- 이번 주 = 기준일 포함 최근 7일, 전주 = 그 직전 7일",
-        f"- 전주 대비 증감률을 계산한 행: {int(merged['audi_change_7d'].notna().sum())} / 계산 못 한 행: {int(merged['audi_change_7d'].isna().sum())} (전주에 Top10 기록이 없거나, 수집 시작 직후라 전주 데이터가 없음)",
-        f"- 전주 7일 데이터가 모두 있는 행: {int((merged['window_days_prev7d'] == WINDOW).sum())}",
-        f"- 이번 주 Top10 일수가 5일 미만인 행: {int((merged['days_in_7d'] < 5).sum())} (평균을 믿기 어려워 판단 보류 권장)",
-        "- 계산식: audi_change_7d = (이번 주 관객 합 ÷ 이번 주 일수) ÷ (전주 관객 합 ÷ 전주 일수) × 100 − 100",
+        "- 최근 7일 = 기준일 전날까지 7일 (D-7 ~ D-1, 당일 제외)",
+        "- 7일 중 수집하지 않은 날이 있으면 그 기간 값은 빈칸 / 기간은 온전한데 영화가 Top10에 없었으면 일수 0, 나머지 빈칸 (행은 지우지 않음)",
+        f"- 최근 7일 기간이 온전한 행: {int(merged['days_in_7d_prev'].notna().sum())} / 수집 시작 직후라 빈칸인 행: {int(merged['days_in_7d_prev'].isna().sum())}",
+        f"- 상영 효율(efficiency_7d_prev)을 계산한 행: {int(merged['efficiency_7d_prev'].notna().sum())} / 빈칸: {int(merged['efficiency_7d_prev'].isna().sum())} "
+        f"(이 중 최근 7일 Top10 기록이 없는 행 {int((merged['days_in_7d_prev'] == 0).sum())}, 대부분 개봉 첫 주)",
+        f"- 최근 7일 Top10 일수가 1~4일인 행: {int(merged['days_in_7d_prev'].between(1, 4).sum())} (평균을 믿기 어려워 화면에서 '참고용' 표시)",
+        "- 계산식: efficiency_7d_prev = (최근 7일 관객 합 ÷ 상영 횟수 합) ÷ (같은 7일 Top10 전체 관객 합 ÷ 상영 횟수 합)",
         "",
         "## ⑥ 제거·실패 건수 (0건이면 확인한 방법)",
         "",
@@ -449,25 +420,20 @@ def write_report(merged, log, source_name, files):
 # ─────────────────────────────────────────────
 # 7. 샘플 만들기 (인증키 없는 팀이 실행할 수 있게)
 # ─────────────────────────────────────────────
-def make_sample(days=3):
-    """data/raw 원본에서 앞쪽 며칠만 잘라 data/sample 에 같은 형식으로 저장"""
-    box, _ = read_all(RAW_DIR, BOX_PATTERN)
-    if box is None:
-        print("⚠️ data/raw 에 원본이 없어 샘플을 만들 수 없습니다.")
-        return
-    first = sorted(box["date"].dropna().unique())[:days]
-    box_s = box[box["date"].isin(first)]
-    SAMPLE_DIR.mkdir(parents=True, exist_ok=True)
-    box_s.to_csv(SAMPLE_DIR / "boxoffice_sample.csv", index=False, encoding="utf-8-sig")
+def make_sample(out, days=SAMPLE_DAYS):
+    """정리 결과(out)의 마지막 며칠을 data/sample 에 저장한다 (예전 샘플 CSV는 지움).
 
-    info, _ = read_all(RAW_DIR, INFO_PATTERN)
-    if info is not None:
-        info[info["movie_cd"].isin(box_s["movie_cd"])].to_csv(
-            SAMPLE_DIR / "movie_info_sample.csv", index=False, encoding="utf-8-sig")
-    hol, _ = read_all(RAW_DIR, HOLIDAY_PATTERN)
-    if hol is not None:
-        hol.to_csv(SAMPLE_DIR / "holidays_sample.csv", index=False, encoding="utf-8-sig")
-    print(f"📦 샘플 저장: data/sample ({len(first)}일, {len(box_s)}행)")
+    api.py는 data/clean 이 비어 있으면 이 파일을 읽는다. 7일 지표는 전체 기간으로 계산한 값을
+    그대로 담으므로, 샘플 첫날에도 판정 카드가 나온다.
+    """
+    last = sorted(out["date"].unique())[-days:]
+    sample = out[out["date"].isin(last)]
+    SAMPLE_DIR.mkdir(parents=True, exist_ok=True)
+    for old in SAMPLE_DIR.glob("*.csv"):
+        old.unlink()
+    name = f"boxoffice_clean_sample_{last[0].replace('-', '')}_{last[-1].replace('-', '')}.csv"
+    sample.to_csv(SAMPLE_DIR / name, index=False, encoding="utf-8-sig")
+    print(f"📦 샘플 저장: data/sample/{name} ({len(last)}일, {len(sample)}행)")
 
 
 # ─────────────────────────────────────────────
@@ -494,15 +460,7 @@ def run():
     else:
         print("③ 결합: 상세정보 파일 없음 → 건너뜀")
 
-    cols = ["date", "weekday", "day_type", "is_holiday", "holiday_name", "rank", "movie_cd", "movie_nm",
-            "open_dt", "days_since_open", "week_since_open",
-            "genre_nm", "nation_nm", "watch_grade_nm",
-            "audi_cnt", "show_cnt", "audi_per_show", "show_share", "audi_share", "efficiency",
-            "days_in_7d", "audi_avg_7d", "days_in_prev7d", "audi_avg_prev7d", "audi_change_7d",
-            "window_days_7d", "window_days_prev7d", "audi_7d", "show_7d", "audi_prev7d",
-            "audi_per_show_7d", "efficiency_7d",
-            "sales_amt", "avg_price", "scrn_cnt"]
-    out = merged[[c for c in cols if c in merged.columns]].sort_values(["date", "rank"])
+    out = merged[[c for c in OUT_COLS if c in merged.columns]].sort_values(["date", "rank"])
     out["date"] = out["date"].dt.strftime("%Y-%m-%d")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     out.to_csv(OUT_DIR / "boxoffice_clean.csv", index=False, encoding="utf-8-sig")
@@ -512,7 +470,7 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    result, _ = run()
     if "--make-sample" in sys.argv:
-        make_sample()
+        make_sample(result)
     print("✅ 완료")

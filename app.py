@@ -5,7 +5,7 @@
 
 화면 규칙
     - 표: 선택 날짜의 박스오피스 1~10위 전체. 선택 주차(week_since_open) 영화는 이름 앞에 ⭐
-    - 카드: ⭐ 영화만 판정. 기준은 전날 기준 최근 7일 상영 효율(efficiency_7d, 1.0 = 같은 7일 Top10 평균)
+    - 카드: ⭐ 영화만 판정. 기준은 전날(D-1)까지 최근 7일 상영 효율(efficiency_7d_prev, clean.py가 계산, 1.0 = 같은 7일 Top10 평균)
       확대 권고 > 1.10 / 현행 유지 0.90~1.10 / 축소 권고 < 0.90  (3단계 모두 표시)
 """
 import os
@@ -29,7 +29,7 @@ WEEK_OPTIONS = {
     "5주차": [5],
     "6주차": [6],
 }
-UPPER, LOWER = 1.10, 0.90   # 확대 / 축소 기준 (efficiency_7d)
+UPPER, LOWER = 1.10, 0.90   # 확대 / 축소 기준 (efficiency_7d_prev)
 MIN_DAYS_7D = 5             # 최근 7일 중 Top10에 든 날이 이보다 적으면 '참고' 표시
 
 DECISION = {
@@ -125,7 +125,8 @@ def show_table(df: pd.DataFrame, cols: list[str]):
 
 # ── 판정 ─────────────────────────────
 def decide(eff) -> str:
-    """전날 기준 최근 7일 상영 효율로 판정한다. 값이 없으면(전날 Top10 밖) 판정 불가."""
+    """전날(D-1)까지 최근 7일 상영 효율로 판정한다.
+    값이 없으면 판정 불가: 최근 7일 동안 Top10 기록이 없거나(개봉 첫 주 등), 수집 시작 직후라 7일이 안 쌓임."""
     if eff is None or pd.isna(eff):
         return "unknown"
     if eff > UPPER:
@@ -164,7 +165,7 @@ def render_cards(target: pd.DataFrame):
     unknown = target[target["decision"] == "unknown"]
     if not unknown.empty:
         st.caption(
-            f"판정 불가 {len(unknown)}편 (전날 Top 10 기록이 없어 최근 7일 효율을 알 수 없음): "
+            f"판정 불가 {len(unknown)}편 (최근 7일 Top 10 기록이 없거나 수집 초기라 7일 효율을 알 수 없음): "
             + ", ".join(unknown["movie_nm"])
         )
 
@@ -312,6 +313,11 @@ try:
     if not info:
         st.warning(NO_DATA_MSG)
         st.stop()
+    if info.get("source") == "sample":
+        st.info(
+            f"📦 샘플 데이터({info['min_date']} ~ {info['max_date']}, {len(info['dates'])}일)로 실행 중입니다. "
+            "전체 기간을 보려면 `python clean.py`로 data/clean/을 만들어 주세요."
+        )
 
     render_daily(info)
     st.divider()

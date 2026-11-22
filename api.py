@@ -29,50 +29,48 @@ NO_DATA_MSG = "조건에 맞는 데이터가 없습니다"
 COLUMNS = [
     "date", "rank", "movie_cd", "movie_nm", "open_dt", "week_since_open",
     "sales_amt", "audi_cnt", "scrn_cnt", "show_cnt", "audi_per_show",
-    "days_in_7d", "audi_per_show_7d", "efficiency_7d",
+    # 편성 판단용: 전날(D-1)까지 최근 7일 값. clean.py가 계산해 둔 값을 그대로 쓴다
+    "days_in_7d_prev", "audi_per_show_7d_prev", "efficiency_7d_prev",
 ]
-# 편성 판단은 '전날' 기준 최근 7일 값을 쓴다 → 같은 영화의 전날 행 값을 *_prev 로 붙임
-PREV_COLUMNS = ["days_in_7d", "audi_per_show_7d", "efficiency_7d"]
 
 log = logging.getLogger("uvicorn.error")
 
 
 # ── 데이터 읽기 ─────────────────────────────
-def data_files() -> list[Path]:
-    """정리된 CSV 목록. data/clean/ 이 비어 있으면 data/sample/ 을 쓴다."""
-    return sorted(CLEAN_DIR.glob("*.csv")) or sorted(SAMPLE_DIR.glob("*.csv"))
+def data_files() -> tuple[list[Path], str]:
+    """정리된 CSV 목록과 출처. data/clean/ 이 비어 있으면 data/sample/ (clean.py --make-sample 결과)을 쓴다."""
+    files = sorted(CLEAN_DIR.glob("*.csv"))
+    if files:
+        return files, "clean"
+    return sorted(SAMPLE_DIR.glob("*.csv")), "sample"
 
 
 def read_data(files: list[Path]) -> pd.DataFrame:
     if not files:
-        raise FileNotFoundError("data/clean/ 과 data/sample/ 에 CSV 파일이 없습니다.")
+        raise FileNotFoundError("data/clean/ 과 data/sample/ 에 CSV 파일이 없습니다. python clean.py 를 실행하세요.")
 
     df = pd.concat(
         (pd.read_csv(f, encoding="utf-8-sig", dtype={"movie_cd": str}) for f in files),
         ignore_index=True,
     )
-    # 샘플 데이터에는 회당 관객 수가 없으므로 직접 계산
-    if "audi_per_show" not in df.columns:
-        df["audi_per_show"] = (df["audi_cnt"] / df["show_cnt"].where(df["show_cnt"] > 0)).round(1)
-
-    # 7일 지표 등 clean.py가 만드는 컬럼이 없으면(샘플 데이터) 빈칸으로 둔다
+    missing = [c for c in COLUMNS if c not in df.columns]
+    if missing:
+        # 예전 형식 CSV여도 서버는 멈추지 않게 빈칸으로 두고 경고만 남긴다 (해당 값은 화면에서 '판정 불가')
+        log.warning("정리 결과에 없는 컬럼이 있어 빈칸으로 둡니다: %s (python clean.py 를 다시 실행하세요)", missing)
     df = df.reindex(columns=COLUMNS).copy()
+
     day = pd.to_datetime(df["date"])
     opened = pd.to_datetime(df["open_dt"], errors="coerce")
     df["date"] = day.dt.strftime("%Y-%m-%d")
     df["open_dt"] = opened.dt.strftime("%Y-%m-%d")
-
+    if df["audi_per_show"].isna().all():
+        df["audi_per_show"] = (df["audi_cnt"] / df["show_cnt"].where(df["show_cnt"] > 0)).round(1)
     # 개봉 주차 = (조회 날짜 - 개봉일) // 7 + 1. clean.py 값이 있으면 그대로 쓴다 (같은 공식)
     if df["week_since_open"].isna().all():
         df["week_since_open"] = ((day - opened).dt.days // 7 + 1)
     df["week_since_open"] = df["week_since_open"].astype("Int64")
-    df = df.drop_duplicates(subset=["date", "movie_cd"]).reset_index(drop=True)
-
-    # 전날 값 붙이기: 같은 영화의 (날짜 - 1일) 행. 전날 Top10에 없었으면 빈칸
-    prev = df[["date", "movie_cd", *PREV_COLUMNS]].copy()
-    prev["date"] = (pd.to_datetime(prev["date"]) + pd.Timedelta(days=1)).dt.strftime("%Y-%m-%d")
-    prev = prev.rename(columns={c: f"{c}_prev" for c in PREV_COLUMNS})
-    return df.merge(prev, on=["date", "movie_cd"], how="left")
+    df["days_in_7d_prev"] = df["days_in_7d_prev"].astype("Int64")
+    return df.drop_duplicates(subset=["date", "movie_cd"]).reset_index(drop=True)
 
 
 class DataStore:
@@ -87,6 +85,7 @@ class DataStore:
         self._lock = threading.Lock()
         self._df: pd.DataFrame | None = None
         self._signature = None
+        self.source = None   # "clean" 또는 "sample"
 
     @staticmethod
     def _signature_of(files: list[Path]):
@@ -95,12 +94,12 @@ class DataStore:
     def get(self) -> pd.DataFrame:
         with self._lock:
             try:
-                files = data_files()
+                files, source = data_files()
                 sig = self._signature_of(files)
                 if sig != self._signature:
                     self._df = read_data(files)
-                    self._signature = sig
-                    log.info("데이터를 다시 읽었습니다: %d행", len(self._df))
+                    self._signature, self.source = sig, source
+                    log.info("데이터를 다시 읽었습니다 (%s): %d행", source, len(self._df))
             except Exception:
                 if self._df is None:
                     raise
@@ -132,7 +131,7 @@ def get_dates():
     dates = sorted(store.get()["date"].unique())
     if not dates:
         raise HTTPException(status_code=404, detail=NO_DATA_MSG)
-    return {"min_date": dates[0], "max_date": dates[-1], "dates": dates}
+    return {"min_date": dates[0], "max_date": dates[-1], "dates": dates, "source": store.source}
 
 
 @app.get("/api/movies")

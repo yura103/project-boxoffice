@@ -1,1 +1,1 @@
-﻿date,rank,movie_cd,movie_nm,open_dt,sales_amt,audi_cnt,scrn_cnt,show_cnt
+﻿date,rank,movie_cd,movie_nm,open_dt,sales_amt,audi_cnt,scrn_cnt,show_cnt,fetched_at,genre_nm,nation_nm,watch_grade_nm
