@@ -53,10 +53,10 @@ streamlit run app.py            # 화면 (다른 터미널에서)
 
 ```bash
 python clean.py     # 정리 결과 만들기 (결과 파일 테스트에 필요)
-pytest -q           # 36 passed
+pytest -q           # 37 passed
 ```
 
-`python clean.py`를 안 하면 정리 결과를 확인하는 테스트 11개는 건너뜁니다 (25 passed, 11 skipped).
+`python clean.py`를 안 하면 정리 결과를 확인하는 테스트 11개는 건너뜁니다 (26 passed, 11 skipped).
 
 ## 폴더 구조
 
